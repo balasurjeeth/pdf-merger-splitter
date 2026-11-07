@@ -1,2 +1,72 @@
-# pdf-merger-splitter
-A beginner-friendly Python tool to merge and split PDF files
+# PDF Merger and Splitter
+
+A small command-line program for merging PDF files and splitting a PDF into one file per page. It is written in Python and designed to be easy to follow for beginners.
+
+## What you need
+
+- Python 3.9 or newer
+- The Python package in `requirements.txt` (installed in the steps below)
+
+## Set up
+
+Open a terminal in this project folder and create a virtual environment:
+
+```powershell
+py -m venv .venv
+```
+
+Activate it in Windows PowerShell:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+On macOS or Linux, activate it with:
+
+```sh
+source .venv/bin/activate
+```
+
+Then install the one dependency:
+
+```sh
+python -m pip install -r requirements.txt
+```
+
+If PowerShell does not allow activation, you can skip that step and run commands with `.\.venv\Scripts\python.exe` instead of `python`.
+
+## Merge PDF files
+
+Put the PDFs you want to merge in the project folder (or use their full paths), then run:
+
+```sh
+python pdf_tools.py merge first.pdf second.pdf --output combined.pdf
+```
+
+You can merge more than two PDFs by adding their names before `--output`. The files are combined in the order you list them.
+
+## Split a PDF
+
+This command creates an output folder and writes one PDF per page into it:
+
+```sh
+python pdf_tools.py split combined.pdf --output-dir pages
+```
+
+The output files are named `combined_page_001.pdf`, `combined_page_002.pdf`, and so on.
+
+## Run the tests
+
+From the project folder, run:
+
+```sh
+python -m unittest discover -v
+```
+
+The tests make temporary PDFs, so you do not need to provide your own files to run them.
+
+## Project files
+
+- `pdf_tools.py` contains the merge/split functions and command-line interface.
+- `tests/` contains automated tests for the core operations.
+- `requirements.txt` lists the external Python package used by the program.
