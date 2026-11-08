@@ -55,6 +55,16 @@ python pdf_tools.py split combined.pdf --output-dir pages
 
 The output files are named `combined_page_001.pdf`, `combined_page_002.pdf`, and so on.
 
+To split only specific pages, use a comma-separated list. Ranges are supported too:
+
+```sh
+python pdf_tools.py split combined.pdf --output-dir selected-pages --pages 1,3-5
+```
+
+This writes pages 1, 3, 4, and 5. Page numbers start at 1, and output filenames keep the original page numbers.
+
+The merge command also checks that the output is not the same file as one of its inputs, including when both paths are hard links to the same file.
+
 ## Run the tests
 
 From the project folder, run:
