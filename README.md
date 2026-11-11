@@ -63,6 +63,10 @@ python pdf_tools.py split combined.pdf --output-dir selected-pages --pages 1,3-5
 
 This writes pages 1, 3, 4, and 5. Page numbers start at 1, and output filenames keep the original page numbers.
 
+Split outputs are not overwritten by default. Add `--overwrite` to replace
+existing page files. Both commands write each PDF to a temporary file before
+replacing its destination, helping keep outputs intact if a write fails.
+
 The merge command also checks that the output is not the same file as one of its inputs, including when both paths are hard links to the same file.
 
 ## Run the tests

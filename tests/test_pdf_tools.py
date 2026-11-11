@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from pypdf import PdfReader, PdfWriter
 
@@ -54,6 +55,18 @@ class PdfToolsTests(unittest.TestCase):
 
         self.assertEqual(len(PdfReader(str(input_pdf)).pages), 1)
 
+    def test_merge_keeps_existing_output_when_writing_fails(self):
+        input_pdf = self.create_pdf(self.root / "source.pdf", 1)
+        output_pdf = self.root / "combined.pdf"
+        output_pdf.write_bytes(b"previous output")
+
+        with patch.object(PdfWriter, "write", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                merge_pdfs([input_pdf], output_pdf)
+
+        self.assertEqual(output_pdf.read_bytes(), b"previous output")
+        self.assertEqual(list(self.root.glob(".combined.pdf.*.tmp")), [])
+
     def test_split_writes_one_pdf_per_page(self):
         input_pdf = self.create_pdf(self.root / "source.pdf", 3)
         output_dir = self.root / "pages"
@@ -88,6 +101,30 @@ class PdfToolsTests(unittest.TestCase):
             split_pdf(input_pdf, self.root / "invalid", [3])
         with self.assertRaisesRegex(ValueError, "more than once"):
             split_pdf(input_pdf, self.root / "duplicate", [1, 1])
+
+    def test_split_preserves_existing_output_by_default(self):
+        input_pdf = self.create_pdf(self.root / "source.pdf", 1)
+        output_dir = self.root / "pages"
+        output_dir.mkdir()
+        existing_output = output_dir / "source_page_001.pdf"
+        existing_output.write_bytes(b"keep this file")
+
+        with self.assertRaisesRegex(FileExistsError, "use --overwrite"):
+            split_pdf(input_pdf, output_dir)
+
+        self.assertEqual(existing_output.read_bytes(), b"keep this file")
+
+    def test_split_can_replace_existing_outputs_when_requested(self):
+        input_pdf = self.create_pdf(self.root / "source.pdf", 1)
+        output_dir = self.root / "pages"
+        output_dir.mkdir()
+        existing_output = output_dir / "source_page_001.pdf"
+        existing_output.write_bytes(b"old content")
+
+        output_paths = split_pdf(input_pdf, output_dir, overwrite=True)
+
+        self.assertEqual(output_paths, [existing_output])
+        self.assertEqual(len(PdfReader(str(existing_output)).pages), 1)
 
     def test_page_selection_parser_expands_ranges(self):
         self.assertEqual(_parse_page_selection("1, 3-5", 5), [1, 3, 4, 5])
