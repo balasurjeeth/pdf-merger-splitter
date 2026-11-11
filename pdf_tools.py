@@ -1,6 +1,8 @@
 """Merge PDF files or split a PDF into one file per page."""
 
 import argparse
+import os
+import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Optional, Sequence, Union
@@ -16,6 +18,25 @@ def _paths_are_same_file(first: Path, second: Path) -> bool:
     if first.resolve() == second.resolve():
         return True
     return first.exists() and second.exists() and first.samefile(second)
+
+
+def _write_pdf(writer: PdfWriter, output_path: Path) -> None:
+    """Write a PDF to a temporary file before replacing its destination."""
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            writer.write(temporary_file)
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def merge_pdfs(input_paths: Sequence[Path], output_path: Path) -> int:
@@ -35,8 +56,7 @@ def merge_pdfs(input_paths: Sequence[Path], output_path: Path) -> int:
 
         page_count = len(writer.pages)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("wb") as output_file:
-            writer.write(output_file)
+        _write_pdf(writer, output_path)
 
     return page_count
 
@@ -45,6 +65,7 @@ def split_pdf(
     input_path: Path,
     output_dir: Path,
     pages: Optional[Union[Sequence[int], str]] = None,
+    overwrite: bool = False,
 ) -> list[Path]:
     """Write selected one-based page numbers into separate files."""
     input_path = Path(input_path)
@@ -62,19 +83,32 @@ def split_pdf(
             raise ValueError("Select at least one page to split.")
         if len(set(page_numbers)) != len(page_numbers):
             raise ValueError("A page number cannot be selected more than once.")
-        if any(page_number < 1 or page_number > page_count for page_number in page_numbers):
+        if any(
+            page_number < 1 or page_number > page_count
+            for page_number in page_numbers
+        ):
             raise ValueError(f"Page numbers must be between 1 and {page_count}.")
 
+    output_paths = [
+        output_dir / f"{input_path.stem}_page_{page_number:03d}.pdf"
+        for page_number in page_numbers
+    ]
     output_dir.mkdir(parents=True, exist_ok=True)
+    for output_path in output_paths:
+        if _paths_are_same_file(input_path, output_path):
+            raise ValueError(
+                f"An output page would overwrite the source PDF: {output_path}"
+            )
+        if output_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"Output file already exists: {output_path} "
+                "(use --overwrite to replace it)."
+            )
 
-    output_paths = []
-    for page_number in page_numbers:
+    for page_number, output_path in zip(page_numbers, output_paths):
         writer = PdfWriter()
         writer.add_page(reader.pages[page_number - 1])
-        output_path = output_dir / f"{input_path.stem}_page_{page_number:03d}.pdf"
-        with output_path.open("wb") as output_file:
-            writer.write(output_file)
-        output_paths.append(output_path)
+        _write_pdf(writer, output_path)
 
     return output_paths
 
@@ -126,17 +160,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--pages",
         help="optional one-based pages to split, for example: 1,3-5",
     )
+    split_command.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="replace output page files that already exist",
+    )
 
     arguments = parser.parse_args(argv)
     try:
         if arguments.command == "merge":
             page_count = merge_pdfs(arguments.inputs, arguments.output)
-            print(f"Merged {len(arguments.inputs)} PDF file(s) into {arguments.output} ({page_count} pages).")
+            print(
+                f"Merged {len(arguments.inputs)} PDF file(s) into "
+                f"{arguments.output} ({page_count} pages)."
+            )
         else:
             output_paths = split_pdf(
-                arguments.input, arguments.output_dir, arguments.pages
+                arguments.input,
+                arguments.output_dir,
+                arguments.pages,
+                overwrite=arguments.overwrite,
             )
-            print(f"Split {arguments.input} into {len(output_paths)} page file(s) in {arguments.output_dir}.")
+            print(
+                f"Split {arguments.input} into {len(output_paths)} page file(s) "
+                f"in {arguments.output_dir}."
+            )
     except (OSError, PdfReadError, ValueError) as error:
         parser.error(str(error))
 
