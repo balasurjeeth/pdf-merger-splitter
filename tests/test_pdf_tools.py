@@ -2,12 +2,13 @@ import io
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from pypdf import PdfReader, PdfWriter
 
+import pdf_tools
 from pdf_tools import _parse_page_selection, main, merge_pdfs, split_pdf
 
 
@@ -62,10 +63,117 @@ class PdfToolsTests(unittest.TestCase):
 
         with patch.object(PdfWriter, "write", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(OSError, "disk full"):
-                merge_pdfs([input_pdf], output_pdf)
+                merge_pdfs([input_pdf], output_pdf, overwrite=True, retries=0)
 
         self.assertEqual(output_pdf.read_bytes(), b"previous output")
         self.assertEqual(list(self.root.glob(".combined.pdf.*.tmp")), [])
+
+    def test_merge_refuses_to_replace_existing_output_by_default(self):
+        input_pdf = self.create_pdf(self.root / "source.pdf", 1)
+        output_pdf = self.root / "combined.pdf"
+        output_pdf.write_bytes(b"keep this file")
+
+        with self.assertRaisesRegex(FileExistsError, "use --overwrite"):
+            merge_pdfs([input_pdf], output_pdf)
+
+        self.assertEqual(output_pdf.read_bytes(), b"keep this file")
+
+    def test_merge_retries_io_error_with_a_fresh_writer(self):
+        input_pdf = self.create_pdf(self.root / "source.pdf", 1)
+        output_pdf = self.root / "combined.pdf"
+        real_write = pdf_tools._write_pdf
+        retry_messages = []
+        write_attempts = 0
+
+        def remember_retry(number, error):
+            retry_messages.append((number, str(error)))
+
+        def fail_once(writer, path):
+            nonlocal write_attempts
+            write_attempts += 1
+            if write_attempts == 1:
+                raise OSError("file is busy")
+            real_write(writer, path)
+
+        with patch(
+            "pdf_tools._write_pdf",
+            side_effect=fail_once,
+        ) as write_pdf:
+            page_count = merge_pdfs(
+                [input_pdf],
+                output_pdf,
+                retries=1,
+                on_retry=remember_retry,
+            )
+
+        self.assertEqual(page_count, 1)
+        self.assertEqual(write_pdf.call_count, 2)
+        self.assertEqual(retry_messages, [(1, "file is busy")])
+        self.assertEqual(len(PdfReader(str(output_pdf)).pages), 1)
+
+    def test_merge_command_accepts_short_output_option(self):
+        first_pdf = self.create_pdf(self.root / "first.pdf", 1)
+        second_pdf = self.create_pdf(self.root / "second.pdf", 2)
+        output_pdf = self.root / "combined.pdf"
+        message = io.StringIO()
+
+        with redirect_stdout(message):
+            result = main(
+                [
+                    "merge",
+                    str(first_pdf),
+                    str(second_pdf),
+                    "-o",
+                    str(output_pdf),
+                ]
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(len(PdfReader(str(output_pdf)).pages), 3)
+        self.assertIn("3 pages", message.getvalue())
+
+    def test_merge_command_notifies_and_retries_before_reporting_failure(self):
+        input_pdf = self.create_pdf(self.root / "source.pdf", 1)
+        output_pdf = self.root / "combined.pdf"
+        output_pdf.write_bytes(b"previous output")
+        error_output = io.StringIO()
+
+        with patch("pdf_tools._write_pdf", side_effect=OSError("disk full")):
+            with redirect_stderr(error_output):
+                result = main(
+                    [
+                        "merge",
+                        str(input_pdf),
+                        "-o",
+                        str(output_pdf),
+                        "--overwrite",
+                    ]
+                )
+
+        self.assertEqual(result, 1)
+        self.assertIn("Retrying (1/1)", error_output.getvalue())
+        self.assertIn("Merge failed after 2 attempt(s)", error_output.getvalue())
+        self.assertEqual(output_pdf.read_bytes(), b"previous output")
+        self.assertEqual(list(self.root.glob(".combined.pdf.*.tmp")), [])
+
+    def test_merge_command_reports_invalid_pdf_without_retrying(self):
+        invalid_pdf = self.root / "broken.pdf"
+        invalid_pdf.write_bytes(b"not a PDF")
+        error_output = io.StringIO()
+
+        with redirect_stderr(error_output):
+            result = main(
+                [
+                    "merge",
+                    str(invalid_pdf),
+                    "-o",
+                    str(self.root / "combined.pdf"),
+                ]
+            )
+
+        self.assertEqual(result, 1)
+        self.assertIn("damaged or unsupported", error_output.getvalue())
+        self.assertNotIn("Retrying", error_output.getvalue())
 
     def test_split_writes_one_pdf_per_page(self):
         input_pdf = self.create_pdf(self.root / "source.pdf", 3)
