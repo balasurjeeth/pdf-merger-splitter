@@ -2,14 +2,20 @@
 
 import argparse
 import os
+import shutil
 import sys
 import tempfile
 from contextlib import ExitStack
+from glob import glob
 from pathlib import Path
-from typing import Callable, Optional, Sequence, Union
+from typing import BinaryIO, Callable, Optional, Sequence, Union
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
+
+IO_ERROR_EXIT_CODE = 1
+INPUT_ERROR_EXIT_CODE = 1
+PDF_ERROR_EXIT_CODE = 2
 
 
 def _paths_are_same_file(first: Path, second: Path) -> bool:
@@ -42,20 +48,28 @@ def _write_pdf(writer: PdfWriter, output_path: Path) -> None:
 
 
 def merge_pdfs(
-    input_paths: Sequence[Path],
+    input_paths: Sequence[Optional[Path]],
     output_path: Path,
     overwrite: bool = False,
     retries: int = 1,
     on_retry: Optional[Callable[[int, OSError], None]] = None,
+    stdin_file: Optional[BinaryIO] = None,
 ) -> int:
     """Merge PDFs in order, retrying temporary I/O errors once by default."""
     if not input_paths:
         raise ValueError("Provide at least one PDF to merge.")
     if retries < 0:
         raise ValueError("The retry count cannot be negative.")
+    if input_paths.count(None) > 1:
+        raise ValueError("Read PDF data from stdin only once.")
+    if None in input_paths and stdin_file is None:
+        raise ValueError("No PDF data was provided on stdin.")
 
     output_path = Path(output_path)
-    if any(_paths_are_same_file(output_path, path) for path in input_paths):
+    if any(
+        path is not None and _paths_are_same_file(output_path, path)
+        for path in input_paths
+    ):
         raise ValueError("The output file must be different from every input PDF.")
     if output_path.exists() and not overwrite:
         raise FileExistsError(
@@ -70,7 +84,14 @@ def merge_pdfs(
             writer = PdfWriter()
             with ExitStack() as stack:
                 for input_path in input_paths:
-                    pdf_file = stack.enter_context(Path(input_path).open("rb"))
+                    if input_path is None:
+                        if stdin_file is None:
+                            raise ValueError("No PDF data was provided on stdin.")
+                        # Rewind the spooled input before each retry.
+                        stdin_file.seek(0)
+                        pdf_file = stdin_file
+                    else:
+                        pdf_file = stack.enter_context(Path(input_path).open("rb"))
                     writer.append(pdf_file)
 
                 page_count = len(writer.pages)
@@ -84,6 +105,55 @@ def merge_pdfs(
                 on_retry(attempt + 1, error)
 
     raise RuntimeError("The PDF merge ended unexpectedly.")
+
+
+def _expand_merge_inputs(values: Sequence[str]) -> list[Optional[Path]]:
+    """Expand glob patterns and directories while keeping the requested order."""
+    input_paths = []
+    for value in values:
+        if value == "-":
+            input_paths.append(None)
+            continue
+
+        matches = sorted(
+            (Path(match) for match in glob(value, recursive=True)),
+            key=lambda path: (str(path).casefold(), str(path)),
+        )
+        if not matches:
+            raise FileNotFoundError(f"No file or path matches: {value}")
+
+        for match in matches:
+            if match.is_dir():
+                # Directory inputs include PDFs in that folder, in stable order.
+                pdf_files = sorted(
+                    (
+                        path
+                        for path in match.iterdir()
+                        if path.is_file() and path.suffix.casefold() == ".pdf"
+                    ),
+                    key=lambda path: (path.name.casefold(), path.name),
+                )
+                if not pdf_files:
+                    raise ValueError(f"No PDF files found in directory: {match}")
+                input_paths.extend(pdf_files)
+            else:
+                input_paths.append(match)
+
+    if input_paths.count(None) > 1:
+        raise ValueError("Read PDF data from stdin only once.")
+    return input_paths
+
+
+def _read_stdin_pdf() -> BinaryIO:
+    """Spool stdin to disk after a small memory buffer for retryable reads."""
+    stdin_file = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+    try:
+        shutil.copyfileobj(sys.stdin.buffer, stdin_file)
+        stdin_file.seek(0)
+    except OSError:
+        stdin_file.close()
+        raise
+    return stdin_file
 
 
 def split_pdf(
@@ -173,7 +243,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
 
     merge_command = commands.add_parser("merge", help="merge several PDF files")
-    merge_command.add_argument("inputs", nargs="+", type=Path, help="PDF files to merge")
+    merge_command.add_argument(
+        "inputs",
+        nargs="+",
+        help="PDF files, directories, glob patterns, or '-' for stdin",
+    )
     merge_command.add_argument(
         "-o",
         "--output",
@@ -212,6 +286,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if arguments.command == "merge":
             attempts = 1
+            input_paths = _expand_merge_inputs(arguments.inputs)
+            stdin_file = _read_stdin_pdf() if None in input_paths else None
 
             def notify_retry(retry_number: int, error: OSError) -> None:
                 nonlocal attempts
@@ -224,40 +300,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
 
             try:
-                page_count = merge_pdfs(
-                    arguments.inputs,
-                    arguments.output,
-                    overwrite=arguments.overwrite,
-                    retries=arguments.retries,
-                    on_retry=notify_retry,
-                )
-            except FileExistsError as error:
-                print(f"Merge not started: {error}", file=sys.stderr)
-                return 1
-            except PdfReadError as error:
-                print(f"Merge failed: {error}", file=sys.stderr)
-                print(
-                    "One of the input PDFs may be damaged or unsupported. "
-                    "The output file was not changed.",
-                    file=sys.stderr,
-                )
-                return 1
-            except OSError as error:
-                print(
-                    f"Merge failed after {attempts} attempt(s): {error}",
-                    file=sys.stderr,
-                )
-                print(
-                    "Check that the input PDFs are readable and the output folder "
-                    "is writable. Any previous output was kept.",
-                    file=sys.stderr,
-                )
-                return 1
-            except ValueError as error:
-                print(f"Merge failed: {error}", file=sys.stderr)
-                return 1
+                try:
+                    page_count = merge_pdfs(
+                        input_paths,
+                        arguments.output,
+                        overwrite=arguments.overwrite,
+                        retries=arguments.retries,
+                        on_retry=notify_retry,
+                        stdin_file=stdin_file,
+                    )
+                except FileExistsError as error:
+                    print(f"Merge not started: {error}", file=sys.stderr)
+                    return IO_ERROR_EXIT_CODE
+                except PdfReadError as error:
+                    print(f"Merge failed: {error}", file=sys.stderr)
+                    print(
+                        "One of the input PDFs may be damaged or unsupported. "
+                        "The output file was not changed.",
+                        file=sys.stderr,
+                    )
+                    return PDF_ERROR_EXIT_CODE
+                except OSError as error:
+                    print(
+                        f"Merge failed after {attempts} attempt(s): {error}",
+                        file=sys.stderr,
+                    )
+                    print(
+                        "Check that the input PDFs are readable and the output folder "
+                        "is writable. Any previous output was kept.",
+                        file=sys.stderr,
+                    )
+                    return IO_ERROR_EXIT_CODE
+                except ValueError as error:
+                    print(f"Invalid merge input: {error}", file=sys.stderr)
+                    return INPUT_ERROR_EXIT_CODE
+            finally:
+                if stdin_file is not None:
+                    stdin_file.close()
             print(
-                f"Merged {len(arguments.inputs)} PDF file(s) into "
+                f"Merged {len(input_paths)} PDF file(s) into "
                 f"{arguments.output} ({page_count} pages)."
             )
         else:
@@ -271,8 +352,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"Split {arguments.input} into {len(output_paths)} page file(s) "
                 f"in {arguments.output_dir}."
             )
-    except (OSError, PdfReadError, ValueError) as error:
-        parser.error(str(error))
+    except PdfReadError as error:
+        print(f"PDF error: {error}", file=sys.stderr)
+        return PDF_ERROR_EXIT_CODE
+    except OSError as error:
+        print(f"I/O error: {error}", file=sys.stderr)
+        return IO_ERROR_EXIT_CODE
+    except ValueError as error:
+        print(f"Input error: {error}", file=sys.stderr)
+        return INPUT_ERROR_EXIT_CODE
 
     return 0
 
