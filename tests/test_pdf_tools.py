@@ -20,13 +20,21 @@ class PdfToolsTests(unittest.TestCase):
     def tearDown(self):
         self.temporary_directory.cleanup()
 
-    def create_pdf(self, path, page_count):
+    def create_pdf(self, path, page_count, page_width=200):
         writer = PdfWriter()
         for _ in range(page_count):
-            writer.add_blank_page(width=200, height=300)
+            writer.add_blank_page(width=page_width, height=300)
         with path.open("wb") as pdf_file:
             writer.write(pdf_file)
         return path
+
+    def create_pdf_bytes(self, page_count):
+        writer = PdfWriter()
+        for _ in range(page_count):
+            writer.add_blank_page(width=200, height=300)
+        pdf_data = io.BytesIO()
+        writer.write(pdf_data)
+        return pdf_data.getvalue()
 
     def test_merge_combines_pages_in_input_order(self):
         first_pdf = self.create_pdf(self.root / "first.pdf", 2)
@@ -132,6 +140,21 @@ class PdfToolsTests(unittest.TestCase):
         self.assertEqual(len(PdfReader(str(output_pdf)).pages), 3)
         self.assertIn("3 pages", message.getvalue())
 
+    def test_merge_command_returns_io_exit_code_for_overwrite_refusal(self):
+        input_pdf = self.create_pdf(self.root / "source.pdf", 1)
+        output_pdf = self.root / "combined.pdf"
+        output_pdf.write_bytes(b"keep this file")
+        error_output = io.StringIO()
+
+        with redirect_stderr(error_output):
+            result = main(
+                ["merge", str(input_pdf), "-o", str(output_pdf)]
+            )
+
+        self.assertEqual(result, 1)
+        self.assertIn("Merge not started", error_output.getvalue())
+        self.assertEqual(output_pdf.read_bytes(), b"keep this file")
+
     def test_merge_command_notifies_and_retries_before_reporting_failure(self):
         input_pdf = self.create_pdf(self.root / "source.pdf", 1)
         output_pdf = self.root / "combined.pdf"
@@ -171,9 +194,150 @@ class PdfToolsTests(unittest.TestCase):
                 ]
             )
 
-        self.assertEqual(result, 1)
+        self.assertEqual(result, 2)
         self.assertIn("damaged or unsupported", error_output.getvalue())
         self.assertNotIn("Retrying", error_output.getvalue())
+
+    def test_merge_command_reports_encrypted_pdf_with_pdf_exit_code(self):
+        encrypted_pdf = self.root / "encrypted.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=300)
+        writer.encrypt("correct-horse")
+        with encrypted_pdf.open("wb") as pdf_file:
+            writer.write(pdf_file)
+        error_output = io.StringIO()
+
+        with redirect_stderr(error_output):
+            result = main(
+                [
+                    "merge",
+                    str(encrypted_pdf),
+                    "-o",
+                    str(self.root / "combined.pdf"),
+                ]
+            )
+
+        self.assertEqual(result, 2)
+        self.assertIn("damaged or unsupported", error_output.getvalue())
+        self.assertNotIn("Retrying", error_output.getvalue())
+
+    def test_merge_command_returns_io_exit_code_for_missing_input(self):
+        error_output = io.StringIO()
+
+        with redirect_stderr(error_output):
+            result = main(
+                [
+                    "merge",
+                    str(self.root / "missing.pdf"),
+                    "-o",
+                    str(self.root / "combined.pdf"),
+                ]
+            )
+
+        self.assertEqual(result, 1)
+        self.assertIn("No file or path matches", error_output.getvalue())
+
+    def test_merge_expands_directory_in_sorted_order(self):
+        input_dir = self.root / "invoices"
+        input_dir.mkdir()
+        self.create_pdf(input_dir / "b.pdf", 2, page_width=300)
+        self.create_pdf(input_dir / "A.PDF", 1, page_width=100)
+        (input_dir / "notes.txt").write_text("not a PDF")
+        output_pdf = self.root / "combined.pdf"
+        message = io.StringIO()
+
+        with redirect_stdout(message):
+            result = main(
+                ["merge", str(input_dir), "-o", str(output_pdf)]
+            )
+
+        self.assertEqual(result, 0)
+        pages = PdfReader(str(output_pdf)).pages
+        self.assertEqual(len(pages), 3)
+        self.assertEqual([float(page.mediabox.width) for page in pages], [100, 300, 300])
+        self.assertIn("2 PDF file(s)", message.getvalue())
+
+    def test_merge_expands_glob_pattern(self):
+        input_dir = self.root / "batch"
+        input_dir.mkdir()
+        self.create_pdf(input_dir / "one.pdf", 1)
+        self.create_pdf(input_dir / "two.pdf", 1)
+        output_pdf = self.root / "combined.pdf"
+        message = io.StringIO()
+
+        with redirect_stdout(message):
+            result = main(
+                ["merge", str(input_dir / "*.pdf"), "-o", str(output_pdf)]
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(len(PdfReader(str(output_pdf)).pages), 2)
+        self.assertIn("2 PDF file(s)", message.getvalue())
+
+    def test_merge_accepts_pdf_from_stdin(self):
+        output_pdf = self.root / "combined.pdf"
+        stdin = type("FakeStdin", (), {"buffer": io.BytesIO(self.create_pdf_bytes(2))})()
+        message = io.StringIO()
+        error_output = io.StringIO()
+        real_write = pdf_tools._write_pdf
+        write_attempts = 0
+
+        def fail_once(writer, path):
+            nonlocal write_attempts
+            write_attempts += 1
+            if write_attempts == 1:
+                raise OSError("file is busy")
+            real_write(writer, path)
+
+        with patch("pdf_tools._write_pdf", side_effect=fail_once):
+            with patch("pdf_tools.sys.stdin", stdin), redirect_stdout(
+                message
+            ), redirect_stderr(error_output):
+                result = main(["merge", "-", "-o", str(output_pdf)])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(len(PdfReader(str(output_pdf)).pages), 2)
+        self.assertIn("Retrying (1/1)", error_output.getvalue())
+
+    def test_split_command_uses_pdf_error_exit_code_for_corrupt_input(self):
+        broken_pdf = self.root / "broken.pdf"
+        broken_pdf.write_bytes(b"not a PDF")
+        error_output = io.StringIO()
+
+        with redirect_stderr(error_output):
+            result = main(
+                [
+                    "split",
+                    str(broken_pdf),
+                    "--output-dir",
+                    str(self.root / "pages"),
+                ]
+            )
+
+        self.assertEqual(result, 2)
+        self.assertIn("PDF error", error_output.getvalue())
+
+    def test_split_command_uses_io_exit_code_for_overwrite_refusal(self):
+        input_pdf = self.create_pdf(self.root / "source.pdf", 1)
+        output_dir = self.root / "pages"
+        output_dir.mkdir()
+        existing_output = output_dir / "source_page_001.pdf"
+        existing_output.write_bytes(b"keep this file")
+        error_output = io.StringIO()
+
+        with redirect_stderr(error_output):
+            result = main(
+                [
+                    "split",
+                    str(input_pdf),
+                    "--output-dir",
+                    str(output_dir),
+                ]
+            )
+
+        self.assertEqual(result, 1)
+        self.assertIn("I/O error", error_output.getvalue())
+        self.assertEqual(existing_output.read_bytes(), b"keep this file")
 
     def test_split_writes_one_pdf_per_page(self):
         input_pdf = self.create_pdf(self.root / "source.pdf", 3)
