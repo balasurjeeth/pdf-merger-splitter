@@ -40,10 +40,22 @@ If PowerShell does not allow activation, you can skip that step and run commands
 Put the PDFs you want to merge in the project folder (or use their full paths), then run:
 
 ```sh
-python pdf_tools.py merge first.pdf second.pdf --output combined.pdf
+python pdf_tools.py merge first.pdf second.pdf
 ```
 
-You can merge more than two PDFs by adding their names before `--output`. The files are combined in the order you list them.
+The output is saved as `merged.pdf`. Add more input names to merge more files;
+they are combined in the order listed. Choose another output name with the short
+`-o` option:
+
+```sh
+python pdf_tools.py merge first.pdf second.pdf -o combined.pdf
+```
+
+By default, the tool refuses to replace an existing output. Add `--overwrite`
+when you intend to replace it. If a file I/O error interrupts a merge, the tool
+displays the error and retries once automatically. Set a different retry count
+with `--retries`, for example `--retries 3`. Invalid or damaged PDFs are reported
+without repeating the same failing operation.
 
 ## Split a PDF
 
