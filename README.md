@@ -109,6 +109,24 @@ replacing its destination, helping keep outputs intact if a write fails.
 
 The merge command also checks that the output is not the same file as one of its inputs, including when both paths are hard links to the same file.
 
+## Find duplicate files
+
+Scan a folder and its subfolders for files that have exactly the same contents:
+
+```sh
+python pdf_tools.py find-duplicates ./documents
+```
+
+You can also provide individual files or multiple folders:
+
+```sh
+python pdf_tools.py find-duplicates ./invoices ./archive/report.pdf
+```
+
+The finder compares file sizes first, then hashes possible matches in chunks to
+avoid loading entire files into memory. It only reports duplicate groups; it
+never deletes or changes files.
+
 ## Run the tests
 
 From the project folder, run:
@@ -121,6 +139,6 @@ The tests make temporary PDFs, so you do not need to provide your own files to r
 
 ## Project files
 
-- `pdf_tools.py` contains the merge/split functions and command-line interface.
+- `pdf_tools.py` contains the merge/split/duplicate-finder commands.
 - `tests/` contains automated tests for the core operations.
 - `requirements.txt` lists the external Python package used by the program.
