@@ -1,6 +1,7 @@
 """Merge PDF files or split a PDF into one file per page."""
 
 import argparse
+import hashlib
 import os
 import shutil
 import sys
@@ -156,6 +157,57 @@ def _read_stdin_pdf() -> BinaryIO:
     return stdin_file
 
 
+def _iter_files(paths: Sequence[Path]) -> list[Path]:
+    """Collect input files recursively, returning each path only once."""
+    files = set()
+    for path in paths:
+        path = Path(path).resolve()
+        if path.is_file():
+            files.add(path)
+        elif path.is_dir():
+            def raise_walk_error(error: OSError) -> None:
+                raise error
+
+            for root, directories, filenames in os.walk(
+                path, onerror=raise_walk_error
+            ):
+                directories.sort(key=lambda name: (name.casefold(), name))
+                files.update((Path(root) / name).resolve() for name in filenames)
+        else:
+            raise FileNotFoundError(f"No file or directory found: {path}")
+    return sorted(files, key=lambda path: (str(path).casefold(), str(path)))
+
+
+def _file_sha256(path: Path) -> str:
+    """Hash a file in chunks so the whole file is never loaded into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as file_handle:
+        for chunk in iter(lambda: file_handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def find_duplicate_files(paths: Sequence[Path]) -> list[list[Path]]:
+    """Find groups of files with identical bytes; never changes the files."""
+    files_by_size = {}
+    for path in _iter_files(paths):
+        files_by_size.setdefault(path.stat().st_size, []).append(path)
+
+    duplicate_groups = []
+    for same_size_files in files_by_size.values():
+        if len(same_size_files) < 2:
+            continue
+        files_by_hash = {}
+        for path in same_size_files:
+            file_hash = _file_sha256(path)
+            files_by_hash.setdefault(file_hash, []).append(path)
+        duplicate_groups.extend(
+            group for group in files_by_hash.values() if len(group) > 1
+        )
+
+    return duplicate_groups
+
+
 def split_pdf(
     input_path: Path,
     output_dir: Path,
@@ -282,6 +334,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="replace output page files that already exist",
     )
 
+    duplicates_command = commands.add_parser(
+        "find-duplicates",
+        help="find files with identical contents without deleting anything",
+    )
+    duplicates_command.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="files or directories to scan (directories include subfolders)",
+    )
+
     arguments = parser.parse_args(argv)
     try:
         if arguments.command == "merge":
@@ -341,7 +404,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"Merged {len(input_paths)} PDF file(s) into "
                 f"{arguments.output} ({page_count} pages)."
             )
-        else:
+        elif arguments.command == "split":
             output_paths = split_pdf(
                 arguments.input,
                 arguments.output_dir,
@@ -352,6 +415,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"Split {arguments.input} into {len(output_paths)} page file(s) "
                 f"in {arguments.output_dir}."
             )
+        else:
+            duplicate_groups = find_duplicate_files(arguments.paths)
+            if not duplicate_groups:
+                print("No duplicate files found.")
+            else:
+                for group_number, group in enumerate(duplicate_groups, start=1):
+                    print(f"Duplicate group {group_number}:")
+                    for path in group:
+                        print(f"  {path}")
+                print(f"Found {len(duplicate_groups)} duplicate group(s).")
     except PdfReadError as error:
         print(f"PDF error: {error}", file=sys.stderr)
         return PDF_ERROR_EXIT_CODE

@@ -9,7 +9,13 @@ from unittest.mock import patch
 from pypdf import PdfReader, PdfWriter
 
 import pdf_tools
-from pdf_tools import _parse_page_selection, main, merge_pdfs, split_pdf
+from pdf_tools import (
+    _parse_page_selection,
+    find_duplicate_files,
+    main,
+    merge_pdfs,
+    split_pdf,
+)
 
 
 class PdfToolsTests(unittest.TestCase):
@@ -35,6 +41,60 @@ class PdfToolsTests(unittest.TestCase):
         pdf_data = io.BytesIO()
         writer.write(pdf_data)
         return pdf_data.getvalue()
+
+    def test_find_duplicate_files_groups_exact_matches_recursively(self):
+        root = self.root / "documents"
+        nested = root / "nested"
+        nested.mkdir(parents=True)
+        first = root / "first.bin"
+        second = nested / "second.bin"
+        different = root / "different.bin"
+        first.write_bytes(b"same contents")
+        second.write_bytes(b"same contents")
+        different.write_bytes(b"other content")
+
+        duplicates = find_duplicate_files([root])
+
+        self.assertEqual(duplicates, [[first, second]])
+        self.assertEqual(first.read_bytes(), b"same contents")
+        self.assertEqual(second.read_bytes(), b"same contents")
+
+    def test_find_duplicate_files_deduplicates_repeated_path_arguments(self):
+        source = self.root / "source.txt"
+        source.write_bytes(b"one file")
+
+        self.assertEqual(find_duplicate_files([source, source.parent / "." / "source.txt"]), [])
+
+    def test_find_duplicate_files_returns_no_groups_for_unique_files(self):
+        first = self.root / "first.txt"
+        second = self.root / "second.txt"
+        first.write_text("first")
+        second.write_text("second and longer")
+
+        with patch("pdf_tools._file_sha256") as hash_file:
+            self.assertEqual(find_duplicate_files([first, second]), [])
+
+        hash_file.assert_not_called()
+
+    def test_find_duplicate_files_rejects_missing_input(self):
+        with self.assertRaisesRegex(FileNotFoundError, "No file or directory found"):
+            find_duplicate_files([self.root / "missing"])
+
+    def test_find_duplicates_command_reports_matches_without_deleting(self):
+        first = self.root / "first.txt"
+        second = self.root / "second.txt"
+        first.write_bytes(b"duplicate")
+        second.write_bytes(b"duplicate")
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            result = main(["find-duplicates", str(self.root)])
+
+        self.assertEqual(result, 0)
+        self.assertIn(str(first), output.getvalue())
+        self.assertIn(str(second), output.getvalue())
+        self.assertTrue(first.exists())
+        self.assertTrue(second.exists())
 
     def test_merge_combines_pages_in_input_order(self):
         first_pdf = self.create_pdf(self.root / "first.pdf", 2)
